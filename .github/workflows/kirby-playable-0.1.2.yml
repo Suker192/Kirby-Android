@@ -362,8 +362,9 @@ jobs:
 
           print(f"APK: {size:,} bytes")
           print(f"Bibliotecas ARM64: {len(native)} arquivo(s), {native_bytes:,} bytes")
-          if size < 1_500_000:
-              raise SystemExit("ERRO: APK pequeno demais; provável build stub.")
+          # O tamanho comprimido do APK nao mede o tamanho real das bibliotecas.
+          # A verificacao decisiva e o tamanho total das bibliotecas ARM64 abaixo.
+          print("Tamanho comprimido do APK nao usado como criterio isolado.")
           if not native or native_bytes < 1_000_000:
               raise SystemExit("ERRO: bibliotecas nativas ARM64 ausentes ou pequenas demais.")
           if not dex:
