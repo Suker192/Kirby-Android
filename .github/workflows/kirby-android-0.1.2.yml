@@ -1,0 +1,98 @@
+name: Kirby Android 0.1.2 - jogo funcional
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/kirby-android-0.1.2.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build APK ARM64 0.1.2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout do repositório Kirby
+        uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Instalar SDK, NDK e CMake
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "ndk;26.3.11579264" \
+            "cmake;3.22.1"
+
+      - name: Baixar fonte mGBA com frontend Android
+        run: |
+          git clone --depth 1 https://github.com/Gitsnup/mgba-android.git mgba-android
+          git clone --depth 1 --branch release-2.30.9 https://github.com/libsdl-org/SDL.git SDL2
+
+      - name: Instalar Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Personalizar identidade e versão do APK Kirby
+        working-directory: mgba-android/src/platform/android
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          gradle = Path("app/build.gradle")
+          s = gradle.read_text()
+          s, n1 = re.subn(r"applicationId\s+['\"][^'\"]+['\"]",
+                          "applicationId 'com.suker.kirbyandroid'", s, count=1)
+          s, n2 = re.subn(r"versionCode\s+\d+", "versionCode 3", s, count=1)
+          s, n3 = re.subn(r"versionName\s+project\.findProperty\('MGBA_VERSION'\)\s*\?:\s*['\"][^'\"]+['\"]",
+                          "versionName '0.1.2'", s, count=1)
+          if not (n1 and n2 and n3):
+              raise SystemExit("Não foi possível ajustar applicationId/versionCode/versionName.")
+          gradle.write_text(s)
+
+          manifest = Path("app/src/main/AndroidManifest.xml")
+          m = manifest.read_text()
+          m = m.replace('android:label="mGBA"', 'android:label="Kirby: Nightmare in Dream Land"')
+          manifest.write_text(m)
+          PY
+
+      - name: Compilar APK debug assinado para instalação
+        working-directory: mgba-android/src/platform/android
+        env:
+          SDL2_SRC: ${{ github.workspace }}/SDL2
+        run: |
+          gradle --no-daemon \
+            -PSDL2_SRC="$SDL2_SRC" \
+            -PMGBA_VERSION=0.1.2 \
+            assembleDebug
+
+      - name: Validar APK gerado
+        run: |
+          APK="mgba-android/src/platform/android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$APK" | grep -E "package: name='com.suker.kirbyandroid'|application-label:'Kirby: Nightmare in Dream Land'"
+          mkdir -p output
+          cp "$APK" output/Kirby-Nightmare-in-Dream-Land-0.1.2-arm64.apk
+
+      - name: Publicar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kirby-Nightmare-in-Dream-Land-v0.1.2-ARM64
+          path: output/Kirby-Nightmare-in-Dream-Land-0.1.2-arm64.apk
+          if-no-files-found: error
+          retention-days: 30
