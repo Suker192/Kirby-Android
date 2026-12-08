@@ -1,0 +1,841 @@
+name: Kirby Android 0.3.1 - controles touchscreen
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - name: Checkout do repositorio Kirby
+        uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+
+      - name: Instalar SDK, NDK e CMake (sem pacote legado tools)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager nao encontrado em $ANDROID_HOME/cmdline-tools"
+            exit 1
+          fi
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "ndk;26.3.11579264" \
+            "cmake;3.22.1"
+
+      - name: Baixar mGBA Android real e SDL2
+        run: |
+          git clone --depth 1 https://github.com/Gitsnup/mgba-android.git mgba-android
+          git clone --depth 1 --branch release-2.30.9 https://github.com/libsdl-org/SDL.git SDL2
+
+      - name: Corrigir seletor e instalar controles virtuais GBA
+        run: |
+          set -euo pipefail
+          python3 - <<'PATCH_PICKER'
+          from pathlib import Path
+          
+          path = Path("mgba-android/src/platform/android/android-ui.c")
+          source = path.read_text()
+          
+          # Keep the ROM browser visible, but pre-highlight baserom.gba when present.
+          old = """\tint selected = 0;
+          \tint scroll = 0;"""
+          new = """\tint selected = 0;
+          \tsize_t preferred;
+          \tfor (preferred = 0; preferred < list.count; ++preferred) {
+          \t\tif (strcasecmp(list.entries[preferred].name, "baserom.gba") == 0) {
+          \t\t\tselected = (int) preferred;
+          \t\t\tbreak;
+          \t\t}
+          \t}
+          \tint scroll = 0;"""
+          if source.count(old) != 1:
+              raise SystemExit("Nao encontrei a inicializacao do item selecionado.")
+          source = source.replace(old, new, 1)
+          
+          old = """\t\t\t\tcase SDLK_RETURN:
+          \t\t\t\tcase SDLK_SPACE:"""
+          new = """\t\t\t\tcase SDLK_x: // Mesmo comando do botao GBA A (pulo do Kirby).
+          \t\t\t\tcase SDLK_RETURN:
+          \t\t\t\tcase SDLK_SPACE:"""
+          if source.count(old) != 1:
+              raise SystemExit("Nao encontrei o comando de confirmacao do seletor.")
+          source = source.replace(old, new, 1)
+          
+          # Android may deliver a tap as SDL mouse input on some SDL configurations.
+          old = """\t\t\tcase SDL_FINGERDOWN: {
+          \t\t\t\tint x = (int) (event.tfinger.x * rw);"""
+          new = """\t\t\tcase SDL_MOUSEBUTTONDOWN: {
+          \t\t\t\tint x = event.button.x;
+          \t\t\t\tint y = event.button.y;
+          \t\t\t\tint row = (y - 100) / ROW_HEIGHT;
+          \t\t\t\tint index = scroll + row;
+          \t\t\t\tif (row >= 0 && index >= 0 && index < (int) list.count) {
+          \t\t\t\t\tselected = index;
+          \t\t\t\t\tresult = strdup(list.entries[selected].path);
+          \t\t\t\t}
+          \t\t\t\tbreak;
+          \t\t\t}
+          \t\t\tcase SDL_FINGERDOWN: {
+          \t\t\t\tint x = (int) (event.tfinger.x * rw);"""
+          if source.count(old) != 1:
+              raise SystemExit("Nao encontrei o manipulador de toque do seletor.")
+          source = source.replace(old, new, 1)
+          
+          path.write_text(source)
+          print("OK: baserom preselecionada; A (SDLK_x), gamepad A, toque e mouse confirmam a ROM.")
+          PATCH_PICKER
+
+          python3 - <<'PATCH_OVERLAY'
+          from pathlib import Path
+
+          path = Path("mgba-android/src/platform/android/android-ui.c")
+          source = path.read_text()
+          marker = "#define MAX_TOUCHES 8"
+          if source.count(marker) != 1:
+              raise SystemExit("Estrutura de overlay mGBA diferente da esperada; nao vou sobrescrever.")
+          replacement = r'''
+          #define MAX_TOUCHES 10
+          
+          enum OverlayShape {
+          	OVERLAY_DPAD = 0,
+          	OVERLAY_CIRCLE,
+          	OVERLAY_PILL
+          };
+          
+          struct OverlayButton {
+          	SDL_Rect rect;
+          	SDL_Keycode key;
+          	const char* label;
+          	enum OverlayShape shape;
+          };
+          
+          static struct {
+          	bool hidden;
+          	SDL_Window* window;
+          	struct {
+          		bool active;
+          		Sint64 id;
+          		SDL_Keycode key;
+          	} touches[MAX_TOUCHES];
+          } overlay;
+          
+          static void _pushKey(SDL_Keycode key, bool down) {
+          	SDL_Event event;
+          	SDL_memset(&event, 0, sizeof(event));
+          	event.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+          	event.key.keysym.sym = key;
+          	event.key.keysym.scancode = SDL_GetScancodeFromKey(key);
+          	event.key.state = down ? SDL_PRESSED : SDL_RELEASED;
+          	event.key.repeat = 0;
+          	SDL_PushEvent(&event);
+          }
+          
+          static void _releaseTouches(void) {
+          	int i;
+          	for (i = 0; i < MAX_TOUCHES; ++i) {
+          		if (overlay.touches[i].active) {
+          			_pushKey(overlay.touches[i].key, false);
+          			overlay.touches[i].active = false;
+          		}
+          	}
+          }
+          
+          static void _updateControllerVisibility(void) {
+          	bool connected = SDL_NumJoysticks() > 0;
+          	if (connected != overlay.hidden) {
+          		overlay.hidden = connected;
+          		if (connected) {
+          			_releaseTouches();
+          		}
+          	}
+          }
+          
+          static int _layout(struct OverlayButton* out) {
+          	int w, h;
+          	if (!overlay.window) {
+          		return 0;
+          	}
+          	SDL_GetWindowSize(overlay.window, &w, &h);
+          	if (w <= 0 || h <= 0) {
+          		return 0;
+          	}
+          
+          	bool landscape = w >= h;
+          	int shortSide = landscape ? h : w;
+          	int cell = shortSide / (landscape ? 8 : 9);
+          	if (cell < 38) cell = 38;
+          	if (cell > 82) cell = 82;
+          
+          	int n = 0;
+          	int dpx = landscape ? w * 16 / 100 : w * 22 / 100;
+          	int dpy = landscape ? h * 73 / 100 : h * 56 / 100;
+          	int d = cell;
+          
+          	// Four independent touch zones forming the classic outlined GBA D-pad.
+          	out[n++] = (struct OverlayButton) {{dpx - d / 2, dpy - d - d / 2, d, d}, SDLK_UP, "^", OVERLAY_DPAD};
+          	out[n++] = (struct OverlayButton) {{dpx - d / 2, dpy + d / 2, d, d}, SDLK_DOWN, "v", OVERLAY_DPAD};
+          	out[n++] = (struct OverlayButton) {{dpx - d - d / 2, dpy - d / 2, d, d}, SDLK_LEFT, "<", OVERLAY_DPAD};
+          	out[n++] = (struct OverlayButton) {{dpx + d / 2, dpy - d / 2, d, d}, SDLK_RIGHT, ">", OVERLAY_DPAD};
+          
+          	// A and B: large circular controls on the right.
+          	int aSize = (int) (cell * 1.42f);
+          	int ax = landscape ? w * 86 / 100 : w * 84 / 100;
+          	int ay = landscape ? h * 68 / 100 : h * 50 / 100;
+          	int bx = landscape ? w * 75 / 100 : w * 65 / 100;
+          	int by = landscape ? h * 86 / 100 : h * 63 / 100;
+          	out[n++] = (struct OverlayButton) {{ax - aSize / 2, ay - aSize / 2, aSize, aSize}, SDLK_x, "A", OVERLAY_CIRCLE};
+          	out[n++] = (struct OverlayButton) {{bx - aSize / 2, by - aSize / 2, aSize, aSize}, SDLK_z, "B", OVERLAY_CIRCLE};
+          
+          	// Shoulder buttons.
+          	int pillW = cell * 2;
+          	int pillH = (int) (cell * 0.72f);
+          	out[n++] = (struct OverlayButton) {{w * 4 / 100, h * 9 / 100, pillW, pillH}, SDLK_a, "L", OVERLAY_PILL};
+          	out[n++] = (struct OverlayButton) {{w - w * 4 / 100 - pillW, h * 9 / 100, pillW, pillH}, SDLK_s, "R", OVERLAY_PILL};
+          
+          	// Start and Select, centered between the two sides.
+          	int smallW = (int) (cell * 1.75f);
+          	int smallH = (int) (cell * 0.62f);
+          	int sy = landscape ? h * 88 / 100 : h * 32 / 100;
+          	out[n++] = (struct OverlayButton) {{w * 42 / 100 - smallW / 2, sy, smallW, smallH}, SDLK_BACKSPACE, "SELECT", OVERLAY_PILL};
+          	out[n++] = (struct OverlayButton) {{w * 58 / 100 - smallW / 2, sy, smallW, smallH}, SDLK_RETURN, "START", OVERLAY_PILL};
+          	return n;
+          }
+          
+          static void _drawCircle(SDL_Renderer* renderer, int cx, int cy, int radius) {
+          	int x = radius;
+          	int y = 0;
+          	int err = 0;
+          	while (x >= y) {
+          		SDL_RenderDrawPoint(renderer, cx + x, cy + y);
+          		SDL_RenderDrawPoint(renderer, cx + y, cy + x);
+          		SDL_RenderDrawPoint(renderer, cx - y, cy + x);
+          		SDL_RenderDrawPoint(renderer, cx - x, cy + y);
+          		SDL_RenderDrawPoint(renderer, cx - x, cy - y);
+          		SDL_RenderDrawPoint(renderer, cx - y, cy - x);
+          		SDL_RenderDrawPoint(renderer, cx + y, cy - x);
+          		SDL_RenderDrawPoint(renderer, cx + x, cy - y);
+          		if (err <= 0) {
+          			++y;
+          			err += 2 * y + 1;
+          		}
+          		if (err > 0) {
+          			--x;
+          			err -= 2 * x + 1;
+          		}
+          	}
+          }
+          
+          static void _drawDpad(SDL_Renderer* renderer, int cx, int cy, int cell) {
+          	int stroke;
+          	for (stroke = 0; stroke < 3; ++stroke) {
+          		int arm = cell / 2 + stroke;
+          		int half = cell + cell / 2 + stroke;
+          		SDL_Point outline[] = {
+          			{cx - arm, cy - half}, {cx + arm, cy - half},
+          			{cx + arm, cy - arm}, {cx + half, cy - arm},
+          			{cx + half, cy + arm}, {cx + arm, cy + arm},
+          			{cx + arm, cy + half}, {cx - arm, cy + half},
+          			{cx - arm, cy + arm}, {cx - half, cy + arm},
+          			{cx - half, cy - arm}, {cx - arm, cy - arm},
+          			{cx - arm, cy - half}
+          		};
+          		SDL_RenderDrawLines(renderer, outline, (int) (sizeof(outline) / sizeof(outline[0])));
+          	}
+          
+          	// Arrow marks.
+          	int tip = cell / 7;
+          	if (tip < 5) tip = 5;
+          	int stem = cell / 4;
+          	SDL_RenderDrawLine(renderer, cx, cy - cell, cx - tip, cy - cell + stem);
+          	SDL_RenderDrawLine(renderer, cx, cy - cell, cx + tip, cy - cell + stem);
+          	SDL_RenderDrawLine(renderer, cx, cy + cell, cx - tip, cy + cell - stem);
+          	SDL_RenderDrawLine(renderer, cx, cy + cell, cx + tip, cy + cell - stem);
+          	SDL_RenderDrawLine(renderer, cx - cell, cy, cx - cell + stem, cy - tip);
+          	SDL_RenderDrawLine(renderer, cx - cell, cy, cx - cell + stem, cy + tip);
+          	SDL_RenderDrawLine(renderer, cx + cell, cy, cx + cell - stem, cy - tip);
+          	SDL_RenderDrawLine(renderer, cx + cell, cy, cx + cell - stem, cy + tip);
+          }
+          
+          static void _drawPill(SDL_Renderer* renderer, const SDL_Rect* r) {
+          	SDL_Rect line = *r;
+          	int inset;
+          	for (inset = 0; inset < 3; ++inset) {
+          		SDL_RenderDrawRect(renderer, &line);
+          		++line.x; ++line.y; line.w -= 2; line.h -= 2;
+          		if (line.w <= 0 || line.h <= 0) break;
+          	}
+          }
+          
+          void mAndroidOverlaySetWindow(SDL_Window* window) {
+          	overlay.window = window;
+          	_updateControllerVisibility();
+          }
+          
+          void mAndroidOverlayReset(void) {
+          	_releaseTouches();
+          }
+          
+          void mAndroidOverlayHandleEvent(const SDL_Event* event) {
+          	if (event->type == SDL_CONTROLLERDEVICEADDED || event->type == SDL_CONTROLLERDEVICEREMOVED ||
+          	    event->type == SDL_JOYDEVICEADDED || event->type == SDL_JOYDEVICEREMOVED) {
+          		_updateControllerVisibility();
+          		return;
+          	}
+          	if (event->type != SDL_FINGERDOWN && event->type != SDL_FINGERUP && event->type != SDL_FINGERMOTION) {
+          		return;
+          	}
+          	if (!overlay.window || overlay.hidden) {
+          		if (event->type == SDL_FINGERUP) {
+          			int i;
+          			for (i = 0; i < MAX_TOUCHES; ++i) {
+          				if (overlay.touches[i].active && overlay.touches[i].id == event->tfinger.fingerId) {
+          					_pushKey(overlay.touches[i].key, false);
+          					overlay.touches[i].active = false;
+          				}
+          			}
+          		}
+          		return;
+          	}
+          
+          	int w, h;
+          	SDL_GetWindowSize(overlay.window, &w, &h);
+          	int x = (int) (event->tfinger.x * w);
+          	int y = (int) (event->tfinger.y * h);
+          	Sint64 id = event->tfinger.fingerId;
+          	struct OverlayButton buttons[12];
+          	int n = _layout(buttons);
+          
+          	if (event->type == SDL_FINGERDOWN) {
+          		int i, slot = -1;
+          		for (i = 0; i < MAX_TOUCHES; ++i) {
+          			if (!overlay.touches[i].active) { slot = i; break; }
+          		}
+          		if (slot < 0) return;
+          		for (i = 0; i < n; ++i) {
+          			const SDL_Rect* r = &buttons[i].rect;
+          			if (x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h) {
+          				overlay.touches[slot].active = true;
+          				overlay.touches[slot].id = id;
+          				overlay.touches[slot].key = buttons[i].key;
+          				_pushKey(buttons[i].key, true);
+          				return;
+          			}
+          		}
+          		return;
+          	}
+          
+          	int i;
+          	for (i = 0; i < MAX_TOUCHES; ++i) {
+          		if (!overlay.touches[i].active || overlay.touches[i].id != id) continue;
+          		if (event->type == SDL_FINGERUP) {
+          			_pushKey(overlay.touches[i].key, false);
+          			overlay.touches[i].active = false;
+          			continue;
+          		}
+          		const struct OverlayButton* target = NULL;
+          		int j;
+          		for (j = 0; j < n; ++j) {
+          			const SDL_Rect* r = &buttons[j].rect;
+          			if (x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h) {
+          				target = &buttons[j];
+          				break;
+          			}
+          		}
+          		if (!target || target->key != overlay.touches[i].key) {
+          			_pushKey(overlay.touches[i].key, false);
+          			overlay.touches[i].active = false;
+          			if (target) {
+          				overlay.touches[i].active = true;
+          				overlay.touches[i].key = target->key;
+          				_pushKey(target->key, true);
+          			}
+          		}
+          	}
+          }
+          
+          void mAndroidOverlayDraw(SDL_Renderer* renderer, const SDL_Rect* view) {
+          	(void) view;
+          	if (!overlay.window || overlay.hidden) return;
+          	struct OverlayButton buttons[12];
+          	int n = _layout(buttons);
+          	int w, h;
+          	SDL_GetWindowSize(overlay.window, &w, &h);
+          
+          	SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+          	SDL_SetRenderDrawColor(renderer, 225, 228, 238, 155);
+          	int i;
+          	// One continuous cross-shaped D-pad outline.
+          	if (n >= 4) {
+          		int cx = buttons[0].rect.x + buttons[0].rect.w / 2;
+          		int cy = buttons[0].rect.y + buttons[0].rect.h + buttons[0].rect.h / 2;
+          		_drawDpad(renderer, cx, cy, buttons[0].rect.w);
+          	}
+          
+          	for (i = 4; i < n; ++i) {
+          		const SDL_Rect* r = &buttons[i].rect;
+          		if (buttons[i].shape == OVERLAY_CIRCLE) {
+          			int radius = r->w / 2 - 2;
+          			_drawCircle(renderer, r->x + r->w / 2, r->y + r->h / 2, radius);
+          			_drawCircle(renderer, r->x + r->w / 2, r->y + r->h / 2, radius - 2);
+          			_drawCircle(renderer, r->x + r->w / 2, r->y + r->h / 2, radius - 4);
+          		} else {
+          			_drawPill(renderer, r);
+          		}
+          	}
+          
+          	// Pixel-font labels, matching the restrained grey-white reference style.
+          	SDL_Surface* surf = _makeSurface(w, h);
+          	if (!surf) return;
+          	Uint32 ink = SDL_MapRGBA(surf->format, 0xD9, 0xDC, 0xE5, 0xD8);
+          	for (i = 0; i < n; ++i) {
+          		if (buttons[i].shape == OVERLAY_DPAD) continue;
+          		int scale = buttons[i].shape == OVERLAY_CIRCLE ? 3 : 1;
+          		int textW = (int) strlen(buttons[i].label) * 8 * scale;
+          		int tx = buttons[i].rect.x + (buttons[i].rect.w - textW) / 2;
+          		int ty = buttons[i].rect.y + (buttons[i].rect.h - 8 * scale) / 2;
+          		_blitText(surf, buttons[i].label, tx, ty, scale, ink);
+          	}
+          	SDL_Texture* tex = SDL_CreateTextureFromSurface(renderer, surf);
+          	SDL_FreeSurface(surf);
+          	if (tex) {
+          		SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+          		SDL_RenderCopy(renderer, tex, NULL, NULL);
+          		SDL_DestroyTexture(tex);
+          	}
+          }
+          '''
+          source = source[:source.index(marker)] + replacement
+          path.write_text(source)
+          print("OK: overlay GBA implementado com visual branco e transparencias.")
+          PATCH_OVERLAY
+
+          grep -q 'SDLK_x: // Mesmo comando do botao GBA A' mgba-android/src/platform/android/android-ui.c
+          grep -q 'SDL_CONTROLLERDEVICEADDED' mgba-android/src/platform/android/android-ui.c
+          grep -q 'SDL_JOYDEVICEADDED' mgba-android/src/platform/android/android-ui.c
+          grep -q 'mAndroidOverlayHandleEvent' mgba-android/src/platform/android/android-main.c
+          grep -q 'mAndroidOverlayDraw' mgba-android/src/platform/android/android-main.c
+          echo "OK: seletor A e overlay com deteccao de controle externo verificados."
+
+      - name: Configurar Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: false
+          gradle-version: "8.9"
+
+      - name: Trocar tela antiga por app mGBA com seletor de pasta
+        working-directory: mgba-android/src/platform/android
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import xml.etree.ElementTree as ET
+
+          gradle = Path("app/build.gradle")
+          text = gradle.read_text()
+
+          def replace_one(pattern, replacement, label):
+              global text
+              text, count = re.subn(pattern, replacement, text, count=1, flags=re.M)
+              if count != 1:
+                  raise SystemExit("Campo Gradle nao encontrado: " + label)
+
+          replace_one(r"^(\s*applicationId\s+)['\"][^'\"]+['\"]",
+                      r"\1'com.suker.kirbyandroid'", "applicationId")
+          replace_one(r"^(\s*versionCode\s+)\d+",
+                      r"\g<1>31", "versionCode")
+          replace_one(r"^(\s*versionName\s+).*$",
+                      r"\g<1>'0.3.1'", "versionName")
+          gradle.write_text(text)
+
+          manifest_path = Path("app/src/main/AndroidManifest.xml")
+          android = "{http://schemas.android.com/apk/res/android}"
+          ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
+          tree = ET.parse(manifest_path)
+          root = tree.getroot()
+          app = root.find("application")
+          if app is None:
+              raise SystemExit("Manifest sem application.")
+
+          ns = re.search(r'(?m)^\s*namespace\s+[\'"]([^\'"]+)[\'"]', text)
+          manifest_pkg = root.get("package") or (ns.group(1) if ns else None)
+          launcher_class = None
+          for activity in list(app.findall("activity")):
+              for intent_filter in list(activity.findall("intent-filter")):
+                  actions = [x.get(android+"name") for x in intent_filter.findall("action")]
+                  cats = [x.get(android+"name") for x in intent_filter.findall("category")]
+                  if "android.intent.action.MAIN" in actions and "android.intent.category.LAUNCHER" in cats:
+                      launcher_class = activity.get(android+"name")
+                      activity.remove(intent_filter)
+                      break
+              if launcher_class:
+                  break
+          if not launcher_class:
+              raise SystemExit("Nao encontrei a Activity inicial do frontend mGBA.")
+          if launcher_class.startswith("."):
+              launcher_class = (manifest_pkg or "") + launcher_class
+          elif "." not in launcher_class:
+              launcher_class = (manifest_pkg or "") + "." + launcher_class
+          if not launcher_class or launcher_class.startswith("."):
+              raise SystemExit("Nao consegui resolver o nome completo da Activity SDL.")
+
+          new_activity = ET.Element("activity", {
+              android+"name": "com.kirby.android.KirbyFolderActivity",
+              android+"exported": "true",
+              android+"screenOrientation": "unspecified"
+          })
+          intent = ET.SubElement(new_activity, "intent-filter")
+          ET.SubElement(intent, "action", {android+"name": "android.intent.action.MAIN"})
+          ET.SubElement(intent, "category", {android+"name": "android.intent.category.LAUNCHER"})
+          app.insert(0, new_activity)
+          app.set(android+"label", "Kirby: Nightmare in Dream Land")
+          tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+
+          java_dir = Path("app/src/main/java/com/kirby/android")
+          java_dir.mkdir(parents=True, exist_ok=True)
+          java = r'''package com.kirby.android;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.DocumentsContract;
+          import android.view.Gravity;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.io.File;
+          import java.io.InputStream;
+          import java.io.FileOutputStream;
+          import java.util.Locale;
+
+          public final class KirbyFolderActivity extends Activity {
+              private static final int PICK_FOLDER = 731;
+              private static final String EMULATOR_ACTIVITY = "__SDL_ACTIVITY__";
+              private TextView status;
+
+              @Override public void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout layout = new LinearLayout(this);
+                  layout.setOrientation(LinearLayout.VERTICAL);
+                  layout.setGravity(Gravity.CENTER);
+                  layout.setPadding(32, 40, 32, 40);
+                  layout.setBackgroundColor(0xFF24132D);
+
+                  TextView title = new TextView(this);
+                  title.setText("KIRBY: NIGHTMARE IN DREAM LAND");
+                  title.setTextColor(0xFFFFFFFF);
+                  title.setTextSize(22);
+                  title.setGravity(Gravity.CENTER);
+                  layout.addView(title);
+
+                  TextView info = new TextView(this);
+                  info.setText("Selecione a pasta onde esta sua ROM do Kirby (.gba).\nO Android pedira acesso somente a pasta escolhida.");
+                  info.setTextColor(0xFFEADCF2);
+                  info.setTextSize(16);
+                  info.setGravity(Gravity.CENTER);
+                  info.setPadding(0, 28, 0, 28);
+                  layout.addView(info);
+
+                  Button choose = new Button(this);
+                  choose.setText("ESCOLHER PASTA DO JOGO");
+                  choose.setOnClickListener(v -> chooseFolder());
+                  layout.addView(choose);
+
+                  status = new TextView(this);
+                  status.setTextColor(0xFFFFFFFF);
+                  status.setTextSize(13);
+                  status.setGravity(Gravity.CENTER);
+                  status.setPadding(0, 24, 0, 0);
+                  layout.addView(status);
+                  setContentView(layout);
+                  String saved = getSharedPreferences("kirby-folder", MODE_PRIVATE).getString("tree", null);
+                  if (saved != null && hasRoms()) {
+                      launchEmulator();
+                  } else {
+                      chooseFolder();
+                  }
+              }
+
+              private boolean hasRoms() {
+                  File dir = getExternalFilesDir(null);
+                  File[] files = dir == null ? null : dir.listFiles();
+                  if (files == null) return false;
+                  for (File f : files) if (f.isFile() && supported(f.getName())) return true;
+                  return false;
+              }
+
+              private void chooseFolder() {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                      | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                  startActivityForResult(i, PICK_FOLDER);
+              }
+
+              @Override protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  if (request != PICK_FOLDER || result != RESULT_OK || data == null || data.getData() == null) return;
+                  Uri tree = data.getData();
+                  try {
+                      int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                      getContentResolver().takePersistableUriPermission(tree, flags);
+                  } catch (Exception ignored) { }
+                  status.setText("Lendo a pasta e preparando o jogo...");
+                  new Thread(() -> {
+                      int copied = copyFolder(tree, tree, getExternalFilesDir(null), 0);
+                      runOnUiThread(() -> {
+                          if (copied <= 0) {
+                              status.setText("Nenhuma ROM compativel encontrada. Escolha a pasta que contem o arquivo .gba.");
+                              Toast.makeText(this, "Nenhum arquivo GBA/GB encontrado nessa pasta.", Toast.LENGTH_LONG).show();
+                              return;
+                          }
+                          getSharedPreferences("kirby-folder", MODE_PRIVATE).edit().putString("tree", tree.toString()).apply();
+                          Toast.makeText(this, copied + " arquivo(s) de jogo preparado(s).", Toast.LENGTH_LONG).show();
+                          launchEmulator();
+                      });
+                  }).start();
+              }
+
+              private int copyFolder(Uri tree, Uri folder, File destination, int depth) {
+                  if (depth > 8 || destination == null) return 0;
+                  int count = 0;
+                  String docId;
+                  try { docId = DocumentsContract.getDocumentId(folder); }
+                  catch (Exception e) { docId = DocumentsContract.getTreeDocumentId(tree); }
+                  Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+                  String[] columns = {
+                      DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                      DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                      DocumentsContract.Document.COLUMN_MIME_TYPE
+                  };
+                  try (Cursor cursor = getContentResolver().query(children, columns, null, null, null)) {
+                      if (cursor == null) return 0;
+                      while (cursor.moveToNext() && count < 300) {
+                          String id = cursor.getString(0);
+                          String name = cursor.getString(1);
+                          String mime = cursor.getString(2);
+                          Uri child = DocumentsContract.buildDocumentUriUsingTree(tree, id);
+                          if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                              count += copyFolder(tree, child, destination, depth + 1);
+                          } else if (supported(name)) {
+                              File out = uniqueFile(destination, name);
+                              try (InputStream in = getContentResolver().openInputStream(child);
+                                   FileOutputStream stream = new FileOutputStream(out)) {
+                                  if (in == null) continue;
+                                  byte[] buffer = new byte[65536];
+                                  int n;
+                                  while ((n = in.read(buffer)) > 0) stream.write(buffer, 0, n);
+                                  count++;
+                              } catch (Exception e) {
+                                  if (out.exists()) out.delete();
+                              }
+                          }
+                      }
+                  } catch (Exception ignored) { }
+                  return count;
+              }
+
+              private boolean supported(String name) {
+                  String n = name == null ? "" : name.toLowerCase(Locale.ROOT);
+                  return n.endsWith(".gba") || n.endsWith(".agb") || n.endsWith(".gb")
+                      || n.endsWith(".gbc") || n.endsWith(".sgb") || n.endsWith(".cgb")
+                      || n.endsWith(".zip");
+              }
+
+              private File uniqueFile(File dir, String name) {
+                  File f = new File(dir, name);
+                  if (!f.exists()) return f;
+                  int dot = name.lastIndexOf('.');
+                  String base = dot > 0 ? name.substring(0, dot) : name;
+                  String ext = dot > 0 ? name.substring(dot) : "";
+                  int i = 2;
+                  do { f = new File(dir, base + "_" + i++ + ext); } while (f.exists());
+                  return f;
+              }
+
+              private void launchEmulator() {
+                  try {
+                      Intent intent = new Intent();
+                      intent.setClassName(this, EMULATOR_ACTIVITY);
+                      startActivity(intent);
+                      finish();
+                  } catch (Exception e) {
+                      status.setText("Nao foi possivel abrir o motor mGBA: " + e.getMessage());
+                  }
+              }
+          }
+          '''
+          java = java.replace("__SDL_ACTIVITY__", launcher_class)
+          (java_dir / "KirbyFolderActivity.java").write_text(java)
+
+          for strings in Path("app/src/main/res").glob("*/strings.xml"):
+              try:
+                  st = ET.parse(strings)
+                  changed = False
+                  for item in st.getroot().findall("string"):
+                      if item.get("name") in ("app_name", "application_name"):
+                          item.text = "Kirby: Nightmare in Dream Land"
+                          changed = True
+                  if changed:
+                      st.write(strings, encoding="utf-8", xml_declaration=True)
+              except ET.ParseError:
+                  pass
+
+          print("Activity mGBA preservada:", launcher_class)
+          print("Seletor SAF de pasta adicionado.")
+          PY
+
+      - name: Corrigir SDL2 compartilhado e usar JPG original do repositorio
+        run: |
+          set -euo pipefail
+          python3 - <<'PATCH_CMAKE'
+          from pathlib import Path
+
+          cmake = Path("mgba-android/src/platform/android/app/src/main/cpp/CMakeLists.txt")
+          source = cmake.read_text()
+          changes = [
+              ('set(SDL_SHARED OFF CACHE BOOL "" FORCE)',
+               'set(SDL_SHARED ON CACHE BOOL "" FORCE)'),
+              ('set(SDL_STATIC ON CACHE BOOL "" FORCE)',
+               'set(SDL_STATIC OFF CACHE BOOL "" FORCE)'),
+              ('SDL2::SDL2-static', 'SDL2::SDL2'),
+          ]
+          for old, new in changes:
+              if old not in source:
+                  raise SystemExit("Configuracao CMake esperada nao encontrada: " + old)
+              source = source.replace(old, new, 1)
+          cmake.write_text(source)
+          print("OK: SDL2 sera compilado como libSDL2.so compartilhada.")
+          PATCH_CMAKE
+
+          ICON_DIR="mgba-android/src/platform/android/app/src/main/res/drawable-nodpi"
+          mkdir -p "$ICON_DIR"
+          curl --fail --location --retry 3 \
+            "https://raw.githubusercontent.com/Suker192/Kirby-Android/${GITHUB_SHA}/be040162900222aca985282f756cb2be.jpg" \
+            --output "$ICON_DIR/kirby_launcher.jpg"
+
+          python3 - <<'PATCH_ICON'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          icon = Path("mgba-android/src/platform/android/app/src/main/res/drawable-nodpi/kirby_launcher.jpg")
+          data = icon.read_bytes()
+          if not data.startswith(bytes.fromhex("ffd8ff")):
+              raise SystemExit("O JPG original do repositorio nao foi baixado corretamente.")
+
+          manifest = Path("mgba-android/src/platform/android/app/src/main/AndroidManifest.xml")
+          ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
+          tree = ET.parse(manifest)
+          root = tree.getroot()
+          app = root.find("application")
+          if app is None:
+              raise SystemExit("Manifest sem elemento application.")
+          app.set("{http://schemas.android.com/apk/res/android}icon", "@drawable/kirby_launcher")
+          app.set("{http://schemas.android.com/apk/res/android}label", "Kirby: Nightmare in Dream Land")
+          tree.write(manifest, encoding="utf-8", xml_declaration=True)
+          print("OK: icone configurado para o JPG original do repositorio.")
+
+          # Corrige a pasta exibida na tela "No ROMs found" para o applicationId do Kirby.
+          ui = Path("mgba-android/src/platform/android/android-ui.c")
+          if not ui.is_file():
+              raise SystemExit("android-ui.c nao encontrado.")
+          ui_text = ui.read_text()
+          old_path = "Android/data/com.gitsnup.mgbaandroid/files"
+          new_path = "Android/data/com.suker.kirbyandroid/files"
+          if old_path not in ui_text:
+              raise SystemExit("Texto antigo da pasta de ROMs nao encontrado.")
+          ui.write_text(ui_text.replace(old_path, new_path))
+          print("OK: caminho mostrado para ROMs atualizado para o pacote Kirby.")
+          PATCH_ICON
+
+          echo "[KIRBY] Conferindo a mudanca antes de compilar..."
+          grep -nE 'SDL_SHARED|SDL_STATIC|SDL2::SDL2' mgba-android/src/platform/android/app/src/main/cpp/CMakeLists.txt
+          test -s "$ICON_DIR/kirby_launcher.jpg"
+
+      - name: Compilar APK ARM64
+        working-directory: mgba-android/src/platform/android
+        env:
+          SDL2_SRC: ${{ github.workspace }}/SDL2
+        run: |
+          chmod +x ./build-apk.sh
+          ./build-apk.sh
+          APK="$(find app/build/outputs/apk -type f -name '*.apk' | head -n 1)"
+          test -n "$APK"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp "$APK" "$GITHUB_WORKSPACE/out/Kirby-Nightmare-in-Dream-Land-0.3.1.apk"
+
+      - name: Verificar pacote, versao e arquitetura
+        run: |
+          APK="out/Kirby-Nightmare-in-Dream-Land-0.3.1.apk"
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$APK" > /tmp/badging.txt
+          grep -q "com.suker.kirbyandroid" /tmp/badging.txt
+          grep -q "versionCode='31' versionName='0.3.1'" /tmp/badging.txt
+          grep -q "Kirby: Nightmare in Dream Land" /tmp/badging.txt
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/'
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libSDL2.so'
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libmain.so'
+          unzip -l "$APK" | grep -q 'kirby_launcher'
+          ls -lh "$APK"
+
+          # Impede publicar novamente um APK mínimo sem o motor de emulação.
+          python3 - "$APK" <<'CHECK_APK'
+          import sys, zipfile
+          from pathlib import Path
+
+          apk = Path(sys.argv[1])
+          size = apk.stat().st_size
+          with zipfile.ZipFile(apk) as z:
+              native = [
+                  item for item in z.infolist()
+                  if item.filename.startswith("lib/arm64-v8a/")
+                  and item.filename.endswith(".so")
+              ]
+              native_bytes = sum(item.file_size for item in native)
+              dex = any(
+                  item.filename.startswith("classes") and item.filename.endswith(".dex")
+                  for item in z.infolist()
+              )
+
+          print(f"APK: {size:,} bytes")
+          print(f"Bibliotecas ARM64: {len(native)} arquivo(s), {native_bytes:,} bytes")
+          # O tamanho comprimido do APK nao mede o tamanho real das bibliotecas.
+          # A verificacao decisiva e o tamanho total das bibliotecas ARM64 abaixo.
+          print("Tamanho comprimido do APK nao usado como criterio isolado.")
+          if not native or native_bytes < 1_000_000:
+              raise SystemExit("ERRO: bibliotecas nativas ARM64 ausentes ou pequenas demais.")
+          if not dex:
+              raise SystemExit("ERRO: classes DEX ausentes.")
+          print("Validação de tamanho e bibliotecas ARM64 aprovada.")
+          CHECK_APK
+          sha256sum "$APK"
+
+      - name: Publicar APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kirby-Nightmare-in-Dream-Land-0.3.1
+          path: out/Kirby-Nightmare-in-Dream-Land-0.3.1.apk
+          if-no-files-found: error
+          retention-days: 30
