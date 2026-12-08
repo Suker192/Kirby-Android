@@ -1,4 +1,4 @@
-name: Kirby Android 0.1.2 - jogo GBA
+name: Kirby Android 0.1.3 - jogo GBA
 
 on:
   workflow_dispatch:
@@ -74,9 +74,9 @@ jobs:
           replace_one(r"^(\s*applicationId\s+)['\"][^'\"]+['\"]",
                       r"\1'com.suker.kirbyandroid'", "applicationId")
           replace_one(r"^(\s*versionCode\s+)\d+",
-                      r"\g<1>12", "versionCode")
+                      r"\g<1>13", "versionCode")
           replace_one(r"^(\s*versionName\s+).*$",
-                      r"\g<1>'0.1.2'", "versionName")
+                      r"\g<1>'0.1.3'", "versionName")
           gradle.write_text(text)
 
           manifest_path = Path("app/src/main/AndroidManifest.xml")
@@ -318,80 +318,72 @@ jobs:
           print("Seletor SAF de pasta adicionado.")
           PY
 
-      - name: Corrigir SDL2 estatico e aplicar icone Kirby original
+      - name: Corrigir SDL2 compartilhado e usar JPG original do repositorio
         run: |
-          cat > /tmp/kirby_patch_mgba.py <<'PATCH_MGBA'
+          set -euo pipefail
+          python3 - <<'PATCH_CMAKE'
           from pathlib import Path
 
-          # SDL2 e incorporado estaticamente em libmain.so neste build.
-          java_root = Path("mgba-android/src/platform/android/app/src/main/java")
-          java_files = list(java_root.rglob("SDLActivity.java"))
-          if not java_files:
-              raise SystemExit("SDLActivity.java nao encontrado.")
+          cmake = Path("mgba-android/src/platform/android/app/src/main/cpp/CMakeLists.txt")
+          source = cmake.read_text()
+          changes = [
+              ('set(SDL_SHARED OFF CACHE BOOL "" FORCE)',
+               'set(SDL_SHARED ON CACHE BOOL "" FORCE)'),
+              ('set(SDL_STATIC ON CACHE BOOL "" FORCE)',
+               'set(SDL_STATIC OFF CACHE BOOL "" FORCE)'),
+              ('SDL2::SDL2-static', 'SDL2::SDL2'),
+          ]
+          for old, new in changes:
+              if old not in source:
+                  raise SystemExit("Configuracao CMake esperada nao encontrada: " + old)
+              source = source.replace(old, new, 1)
+          cmake.write_text(source)
+          print("OK: SDL2 sera compilado como libSDL2.so compartilhada.")
+          PATCH_CMAKE
 
-          patched = 0
-          for java in java_files:
-              source = java.read_text()
-              marker = "protected String[] getLibraries()"
-              start = source.find(marker)
-              if start < 0:
-                  continue
-              opening = source.find("{", start)
-              if opening < 0:
-                  continue
+          ICON_DIR="mgba-android/src/platform/android/app/src/main/res/drawable-nodpi"
+          mkdir -p "$ICON_DIR"
+          curl --fail --location --retry 3 \
+            "https://raw.githubusercontent.com/Suker192/Kirby-Android/${GITHUB_SHA}/be040162900222aca985282f756cb2be.jpg" \
+            --output "$ICON_DIR/kirby_launcher.jpg"
 
-              depth = 0
-              closing = -1
-              for index in range(opening, len(source)):
-                  if source[index] == "{":
-                      depth += 1
-                  elif source[index] == "}":
-                      depth -= 1
-                      if depth == 0:
-                          closing = index + 1
-                          break
-              if closing < 0:
-                  raise SystemExit("Chaves invalidas em getLibraries(): " + str(java))
+          python3 - <<'PATCH_ICON'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
 
-              replacement = (
-                  'protected String[] getLibraries() {\n'
-                  '        return new String[] { "main" };\n'
-                  '    }'
-              )
-              java.write_text(source[:start] + replacement + source[closing:])
-              patched += 1
+          icon = Path("mgba-android/src/platform/android/app/src/main/res/drawable-nodpi/kirby_launcher.jpg")
+          data = icon.read_bytes()
+          if not data.startswith(bytes.fromhex("ffd8ff")):
+              raise SystemExit("O JPG original do repositorio nao foi baixado corretamente.")
 
-          if patched == 0:
-              raise SystemExit("Metodo getLibraries() nao encontrado.")
-          print("OK: SDLActivity carregara somente libmain.so.")
+          manifest = Path("mgba-android/src/platform/android/app/src/main/AndroidManifest.xml")
+          ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
+          tree = ET.parse(manifest)
+          root = tree.getroot()
+          app = root.find("application")
+          if app is None:
+              raise SystemExit("Manifest sem elemento application.")
+          app.set("{http://schemas.android.com/apk/res/android}icon", "@drawable/kirby_launcher")
+          app.set("{http://schemas.android.com/apk/res/android}label", "Kirby: Nightmare in Dream Land")
+          tree.write(manifest, encoding="utf-8", xml_declaration=True)
+          print("OK: icone configurado para o JPG original do repositorio.")
 
-          original = Path("app/src/main/res/drawable-nodpi/kirby_launcher_original.png")
-          if not original.is_file():
-              raise SystemExit("PNG original do Kirby ausente.")
-          png = original.read_bytes()
-          if not png.startswith(bytes.fromhex("89504e470d0a1a0a")):
-              raise SystemExit("O icone nao e um PNG valido.")
+          # Corrige a pasta exibida na tela "No ROMs found" para o applicationId do Kirby.
+          ui = Path("mgba-android/src/platform/android/android-ui.c")
+          if not ui.is_file():
+              raise SystemExit("android-ui.c nao encontrado.")
+          ui_text = ui.read_text()
+          old_path = "Android/data/com.gitsnup.mgbaandroid/files"
+          new_path = "Android/data/com.suker.kirbyandroid/files"
+          if old_path not in ui_text:
+              raise SystemExit("Texto antigo da pasta de ROMs nao encontrado.")
+          ui.write_text(ui_text.replace(old_path, new_path))
+          print("OK: caminho mostrado para ROMs atualizado para o pacote Kirby.")
+          PATCH_ICON
 
-          resources = Path("mgba-android/src/platform/android/app/src/main/res")
-          if not resources.is_dir():
-              raise SystemExit("Recursos Android do mGBA nao encontrados.")
-
-          copied = 0
-          for folder in resources.glob("mipmap-*"):
-              if folder.is_dir() and "anydpi" not in folder.name:
-                  (folder / "ic_launcher.png").write_bytes(png)
-                  (folder / "ic_launcher_round.png").write_bytes(png)
-                  copied += 2
-
-          drawable = resources / "drawable"
-          drawable.mkdir(parents=True, exist_ok=True)
-          (drawable / "ic_launcher_foreground.png").write_bytes(png)
-
-          if copied == 0:
-              raise SystemExit("Nenhuma pasta mipmap encontrada.")
-          print("OK: icone original copiado para os recursos do launcher.")
-          PATCH_MGBA
-          python3 /tmp/kirby_patch_mgba.py
+          echo "[KIRBY] Conferindo a mudanca antes de compilar..."
+          grep -nE 'SDL_SHARED|SDL_STATIC|SDL2::SDL2' mgba-android/src/platform/android/app/src/main/cpp/CMakeLists.txt
+          test -s "$ICON_DIR/kirby_launcher.jpg"
 
       - name: Compilar APK ARM64
         working-directory: mgba-android/src/platform/android
@@ -403,17 +395,20 @@ jobs:
           APK="$(find app/build/outputs/apk -type f -name '*.apk' | head -n 1)"
           test -n "$APK"
           mkdir -p "$GITHUB_WORKSPACE/out"
-          cp "$APK" "$GITHUB_WORKSPACE/out/Kirby-Nightmare-in-Dream-Land-0.1.2.apk"
+          cp "$APK" "$GITHUB_WORKSPACE/out/Kirby-Nightmare-in-Dream-Land-0.1.3.apk"
 
       - name: Verificar pacote, versao e arquitetura
         run: |
-          APK="out/Kirby-Nightmare-in-Dream-Land-0.1.2.apk"
+          APK="out/Kirby-Nightmare-in-Dream-Land-0.1.3.apk"
           test -s "$APK"
           "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$APK" > /tmp/badging.txt
           grep -q "com.suker.kirbyandroid" /tmp/badging.txt
-          grep -q "versionCode='12' versionName='0.1.2'" /tmp/badging.txt
+          grep -q "versionCode='13' versionName='0.1.3'" /tmp/badging.txt
           grep -q "Kirby: Nightmare in Dream Land" /tmp/badging.txt
           unzip -l "$APK" | grep -q 'lib/arm64-v8a/'
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libSDL2.so'
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libmain.so'
+          unzip -l "$APK" | grep -q 'kirby_launcher'
           ls -lh "$APK"
 
           # Impede publicar novamente um APK mínimo sem o motor de emulação.
@@ -451,7 +446,7 @@ jobs:
       - name: Publicar APK
         uses: actions/upload-artifact@v4
         with:
-          name: Kirby-Nightmare-in-Dream-Land-0.1.2
-          path: out/Kirby-Nightmare-in-Dream-Land-0.1.2.apk
+          name: Kirby-Nightmare-in-Dream-Land-0.1.3
+          path: out/Kirby-Nightmare-in-Dream-Land-0.1.3.apk
           if-no-files-found: error
           retention-days: 30
