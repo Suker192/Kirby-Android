@@ -340,6 +340,36 @@ jobs:
           grep -q "Kirby: Nightmare in Dream Land" /tmp/badging.txt
           unzip -l "$APK" | grep -q 'lib/arm64-v8a/'
           ls -lh "$APK"
+
+          # Impede publicar novamente um APK mínimo sem o motor de emulação.
+          python3 - "$APK" <<'CHECK_APK'
+          import sys, zipfile
+          from pathlib import Path
+
+          apk = Path(sys.argv[1])
+          size = apk.stat().st_size
+          with zipfile.ZipFile(apk) as z:
+              native = [
+                  item for item in z.infolist()
+                  if item.filename.startswith("lib/arm64-v8a/")
+                  and item.filename.endswith(".so")
+              ]
+              native_bytes = sum(item.file_size for item in native)
+              dex = any(
+                  item.filename.startswith("classes") and item.filename.endswith(".dex")
+                  for item in z.infolist()
+              )
+
+          print(f"APK: {size:,} bytes")
+          print(f"Bibliotecas ARM64: {len(native)} arquivo(s), {native_bytes:,} bytes")
+          if size < 1_500_000:
+              raise SystemExit("ERRO: APK pequeno demais; provável build stub.")
+          if not native or native_bytes < 1_000_000:
+              raise SystemExit("ERRO: bibliotecas nativas ARM64 ausentes ou pequenas demais.")
+          if not dex:
+              raise SystemExit("ERRO: classes DEX ausentes.")
+          print("Validação de tamanho e bibliotecas ARM64 aprovada.")
+          CHECK_APK
           sha256sum "$APK"
 
       - name: Publicar APK
