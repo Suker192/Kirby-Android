@@ -318,6 +318,81 @@ jobs:
           print("Seletor SAF de pasta adicionado.")
           PY
 
+      - name: Corrigir SDL2 estatico e aplicar icone Kirby original
+        run: |
+          cat > /tmp/kirby_patch_mgba.py <<'PATCH_MGBA'
+          from pathlib import Path
+
+          # SDL2 e incorporado estaticamente em libmain.so neste build.
+          java_root = Path("mgba-android/src/platform/android/app/src/main/java")
+          java_files = list(java_root.rglob("SDLActivity.java"))
+          if not java_files:
+              raise SystemExit("SDLActivity.java nao encontrado.")
+
+          patched = 0
+          for java in java_files:
+              source = java.read_text()
+              marker = "protected String[] getLibraries()"
+              start = source.find(marker)
+              if start < 0:
+                  continue
+              opening = source.find("{", start)
+              if opening < 0:
+                  continue
+
+              depth = 0
+              closing = -1
+              for index in range(opening, len(source)):
+                  if source[index] == "{":
+                      depth += 1
+                  elif source[index] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          closing = index + 1
+                          break
+              if closing < 0:
+                  raise SystemExit("Chaves invalidas em getLibraries(): " + str(java))
+
+              replacement = (
+                  'protected String[] getLibraries() {\n'
+                  '        return new String[] { "main" };\n'
+                  '    }'
+              )
+              java.write_text(source[:start] + replacement + source[closing:])
+              patched += 1
+
+          if patched == 0:
+              raise SystemExit("Metodo getLibraries() nao encontrado.")
+          print("OK: SDLActivity carregara somente libmain.so.")
+
+          original = Path("app/src/main/res/drawable-nodpi/kirby_launcher_original.png")
+          if not original.is_file():
+              raise SystemExit("PNG original do Kirby ausente.")
+          png = original.read_bytes()
+          if not png.startswith(bytes.fromhex("89504e470d0a1a0a")):
+              raise SystemExit("O icone nao e um PNG valido.")
+
+          resources = Path("mgba-android/src/platform/android/app/src/main/res")
+          if not resources.is_dir():
+              raise SystemExit("Recursos Android do mGBA nao encontrados.")
+
+          copied = 0
+          for folder in resources.glob("mipmap-*"):
+              if folder.is_dir() and "anydpi" not in folder.name:
+                  (folder / "ic_launcher.png").write_bytes(png)
+                  (folder / "ic_launcher_round.png").write_bytes(png)
+                  copied += 2
+
+          drawable = resources / "drawable"
+          drawable.mkdir(parents=True, exist_ok=True)
+          (drawable / "ic_launcher_foreground.png").write_bytes(png)
+
+          if copied == 0:
+              raise SystemExit("Nenhuma pasta mipmap encontrada.")
+          print("OK: icone original copiado para os recursos do launcher.")
+          PATCH_MGBA
+          python3 /tmp/kirby_patch_mgba.py
+
       - name: Compilar APK ARM64
         working-directory: mgba-android/src/platform/android
         env:
