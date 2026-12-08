@@ -394,10 +394,13 @@ jobs:
           ui_text = ui.read_text()
           old_path = "Android/data/com.gitsnup.mgbaandroid/files"
           new_path = "Android/data/com.suker.kirbyandroid/files"
-          if old_path not in ui_text:
-              raise SystemExit("Texto antigo da pasta de ROMs nao encontrado.")
-          ui.write_text(ui_text.replace(old_path, new_path))
-          print("OK: caminho mostrado para ROMs atualizado para o pacote Kirby.")
+          if old_path in ui_text:
+              ui.write_text(ui_text.replace(old_path, new_path, 1))
+              print("OK: caminho mostrado para ROMs atualizado para o pacote Kirby.")
+          elif new_path in ui_text:
+              print("OK: caminho da pasta de ROMs ja estava atualizado pelo patch 0.3.2.")
+          else:
+              raise SystemExit("Nao encontrei nem o caminho antigo nem o caminho Kirby da pasta de ROMs.")
           PATCH_ICON
 
           echo "[KIRBY] Conferindo a mudanca antes de compilar..."
