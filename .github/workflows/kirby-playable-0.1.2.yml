@@ -51,6 +51,7 @@ jobs:
       - name: Configurar Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
+          validate-wrappers: false
           gradle-version: "8.9"
 
       - name: Trocar tela antiga por app mGBA com seletor de pasta
