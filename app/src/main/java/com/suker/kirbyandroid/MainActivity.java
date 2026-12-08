@@ -1,6 +1,8 @@
 package com.suker.kirbyandroid;
 
 import android.app.Activity;
+import android.media.AudioManager;
+import android.media.ToneGenerator;
 import android.os.Bundle;
 import android.graphics.Color;
 import android.view.Gravity;
@@ -27,6 +29,7 @@ public class MainActivity extends Activity {
 
     private GLSurfaceView glView;
     private TextView touchStatus;
+    // KIRBY_PASSO3_AUDIO: efeito sonoro original da interface\n    private ToneGenerator kirbyTone;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -41,6 +44,7 @@ public class MainActivity extends Activity {
             View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
         );
 
+        // KIRBY_PASSO3_AUDIO: inicializa audio da interface\n        if (kirbyTone == null) kirbyTone = new ToneGenerator(AudioManager.STREAM_MUSIC, 65);
         FrameLayout root = new FrameLayout(this);
 
         glView = new GLSurfaceView(this);
@@ -89,6 +93,7 @@ public class MainActivity extends Activity {
 
         glView.setOnTouchListener((view, event) -> {
             if (event.getAction() == MotionEvent.ACTION_DOWN) {
+                // KIRBY_PASSO3_AUDIO: feedback sonoro curto de toque\n                if (kirbyTone != null) kirbyTone.startTone(ToneGenerator.TONE_PROP_BEEP, 70);
                 touchStatus.setText("Toque detectado  •  entrada touchscreen pronta");
                 return true;
             }
@@ -98,6 +103,7 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
+    // KIRBY_PASSO3_AUDIO: libera o recurso de audio\n    @Override\n    protected void onDestroy() {\n        if (kirbyTone != null) {\n            kirbyTone.release();\n            kirbyTone = null;\n        }\n        super.onDestroy();\n    }\n
     private int dp(float value) {
         return (int) (value * getResources().getDisplayMetrics().density + 0.5f);
     }
