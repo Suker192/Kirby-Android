@@ -2,23 +2,36 @@ package com.suker.kirbyandroid;
 
 import android.app.Activity;
 import android.os.Bundle;
-import android.graphics.Canvas;
-import android.graphics.Paint;
 import android.graphics.Color;
-import android.view.View;
+import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.View;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+import android.opengl.GLSurfaceView;
+
+import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.opengles.GL10;
+import android.opengl.GLES20;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
 
 public class MainActivity extends Activity {
-
     static {
         System.loadLibrary("kirby");
     }
 
     public native String nativeGetStatus();
 
+    private GLSurfaceView glView;
+    private TextView touchStatus;
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+
         getWindow().getDecorView().setSystemUiVisibility(
             View.SYSTEM_UI_FLAG_FULLSCREEN |
             View.SYSTEM_UI_FLAG_HIDE_NAVIGATION |
@@ -27,50 +40,173 @@ public class MainActivity extends Activity {
             View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION |
             View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
         );
-        setContentView(new KirbyView());
-    }
 
-    class KirbyView extends View {
-        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        String touchMessage = "Toque na tela para testar";
+        FrameLayout root = new FrameLayout(this);
 
-        KirbyView() {
-            super(MainActivity.this);
-            setFocusable(true);
+        glView = new GLSurfaceView(this);
+        glView.setEGLContextClientVersion(2);
+        glView.setPreserveEGLContextOnPause(true);
+        glView.setRenderer(new KirbyRenderer());
+        glView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
+        root.addView(glView, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+
+        TextView title = new TextView(this);
+        title.setText("KIRBY: NIGHTMARE IN DREAM LAND");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(15);
+        title.setGravity(Gravity.CENTER);
+        title.setShadowLayer(5f, 0f, 2f, Color.BLACK);
+        FrameLayout.LayoutParams titleParams = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP | Gravity.CENTER_HORIZONTAL
+        );
+        titleParams.topMargin = dp(18);
+        root.addView(title, titleParams);
+
+        touchStatus = new TextView(this);
+        String nativeStatus;
+        try {
+            nativeStatus = nativeGetStatus();
+        } catch (Throwable error) {
+            nativeStatus = "JNI indisponível";
         }
+        touchStatus.setText("OpenGL ES 2.0 ativo  •  " + nativeStatus);
+        touchStatus.setTextColor(Color.WHITE);
+        touchStatus.setTextSize(12);
+        touchStatus.setGravity(Gravity.CENTER);
+        touchStatus.setShadowLayer(4f, 0f, 1f, Color.BLACK);
+        FrameLayout.LayoutParams statusParams = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL
+        );
+        statusParams.bottomMargin = dp(18);
+        root.addView(touchStatus, statusParams);
 
-        @Override
-        protected void onDraw(Canvas canvas) {
-            super.onDraw(canvas);
-
-            canvas.drawColor(Color.rgb(23, 19, 33));
-
-            paint.setColor(Color.rgb(245, 138, 181));
-            canvas.drawCircle(getWidth() / 2f, getHeight() / 2f - 35, 55, paint);
-
-            paint.setColor(Color.WHITE);
-            paint.setTextAlign(Paint.Align.CENTER);
-            paint.setTextSize(30);
-            canvas.drawText("KIRBY ANDROID", getWidth() / 2f,
-                getHeight() / 2f + 65, paint);
-
-            paint.setTextSize(17);
-            canvas.drawText(nativeGetStatus(), getWidth() / 2f,
-                getHeight() / 2f + 100, paint);
-
-            paint.setTextSize(15);
-            canvas.drawText(touchMessage, getWidth() / 2f,
-                getHeight() - 35, paint);
-        }
-
-        @Override
-        public boolean onTouchEvent(MotionEvent event) {
+        glView.setOnTouchListener((view, event) -> {
             if (event.getAction() == MotionEvent.ACTION_DOWN) {
-                touchMessage = "Toque detectado!";
-                invalidate();
+                touchStatus.setText("Toque detectado  •  entrada touchscreen pronta");
                 return true;
             }
             return true;
+        });
+
+        setContentView(root);
+    }
+
+    private int dp(float value) {
+        return (int) (value * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    @Override
+    protected void onPause() {
+        if (glView != null) glView.onPause();
+        super.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (glView != null) glView.onResume();
+    }
+
+    private static final class KirbyRenderer implements GLSurfaceView.Renderer {
+        private static final String VERTEX_SHADER =
+            "attribute vec2 aPosition;\n" +
+            "varying vec2 vUv;\n" +
+            "void main() {\n" +
+            "  vUv = (aPosition + 1.0) * 0.5;\n" +
+            "  gl_Position = vec4(aPosition, 0.0, 1.0);\n" +
+            "}\n";
+
+        private static final String FRAGMENT_SHADER =
+            "precision mediump float;\n" +
+            "varying vec2 vUv;\n" +
+            "void main() {\n" +
+            "  vec3 topColor = vec3(0.10, 0.07, 0.16);\n" +
+            "  vec3 bottomColor = vec3(0.34, 0.10, 0.25);\n" +
+            "  vec3 color = mix(bottomColor, topColor, vUv.y);\n" +
+            "  float d = distance(vUv, vec2(0.50, 0.52));\n" +
+            "  float glow = 1.0 - smoothstep(0.08, 0.72, d);\n" +
+            "  color = mix(color, vec3(0.95, 0.34, 0.61), glow * 0.22);\n" +
+            "  gl_FragColor = vec4(color, 1.0);\n" +
+            "}\n";
+
+        private final float[] vertices = {
+            -1f, -1f,
+             1f, -1f,
+            -1f,  1f,
+             1f,  1f
+        };
+        private FloatBuffer vertexBuffer;
+        private int program;
+        private int positionHandle;
+
+        @Override
+        public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+            GLES20.glClearColor(0.10f, 0.07f, 0.16f, 1f);
+            int vertex = compileShader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER);
+            int fragment = compileShader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER);
+
+            program = GLES20.glCreateProgram();
+            GLES20.glAttachShader(program, vertex);
+            GLES20.glAttachShader(program, fragment);
+            GLES20.glLinkProgram(program);
+
+            int[] linked = new int[1];
+            GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linked, 0);
+            if (linked[0] == 0) {
+                String log = GLES20.glGetProgramInfoLog(program);
+                GLES20.glDeleteProgram(program);
+                throw new IllegalStateException("Falha ao vincular shaders: " + log);
+            }
+
+            GLES20.glDeleteShader(vertex);
+            GLES20.glDeleteShader(fragment);
+            positionHandle = GLES20.glGetAttribLocation(program, "aPosition");
+
+            ByteBuffer buffer = ByteBuffer.allocateDirect(vertices.length * 4);
+            buffer.order(ByteOrder.nativeOrder());
+            vertexBuffer = buffer.asFloatBuffer();
+            vertexBuffer.put(vertices);
+            vertexBuffer.position(0);
+        }
+
+        @Override
+        public void onSurfaceChanged(GL10 gl, int width, int height) {
+            GLES20.glViewport(0, 0, width, height);
+        }
+
+        @Override
+        public void onDrawFrame(GL10 gl) {
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+            GLES20.glUseProgram(program);
+            vertexBuffer.position(0);
+            GLES20.glEnableVertexAttribArray(positionHandle);
+            GLES20.glVertexAttribPointer(
+                positionHandle, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer
+            );
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+            GLES20.glDisableVertexAttribArray(positionHandle);
+        }
+
+        private int compileShader(int type, String source) {
+            int shader = GLES20.glCreateShader(type);
+            GLES20.glShaderSource(shader, source);
+            GLES20.glCompileShader(shader);
+
+            int[] compiled = new int[1];
+            GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compiled, 0);
+            if (compiled[0] == 0) {
+                String log = GLES20.glGetShaderInfoLog(shader);
+                GLES20.glDeleteShader(shader);
+                throw new IllegalStateException("Falha ao compilar shader: " + log);
+            }
+            return shader;
         }
     }
 }
